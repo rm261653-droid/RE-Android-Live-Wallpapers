@@ -2,13 +2,15 @@ package com.reandroid.wallpaper.musicvis;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+
 import com.reandroid.utils.Mat4;
-import java.util.Arrays;
+
 import java.util.Random;
 
 /**
- * Pure-logic waveform scene for vis2 (PCM) and vis3 (FFT). Contains ALL data processing, idle/fade,
- * buffer building, and MVP computation. Has ZERO GL imports.
+ * Pure-logic waveform scene for vis2 (PCM) and vis3 (FFT).
+ * Contains ALL data processing, idle/fade, buffer building, and MVP computation.
+ * Has ZERO GL imports.
  */
 public final class WaveScene extends AudioVisBase {
     public enum Mode {
@@ -24,13 +26,12 @@ public final class WaveScene extends AudioVisBase {
     /** 原版按 30fps 写；所有按帧的速率都按这个参考帧归一。 */
     static final float REFERENCE_FPS = 30f;
 
-    /** 原版每帧最多掉多少个分析值（30fps 一帧），上限固定不超过 800。 */
-    static final int MAX_FALL_STEP = 800;
-
-    static final int FALL_STEP = MAX_FALL_STEP;
+    /** 原版每帧最多掉多少个分析值（30fps 一帧）。 */
+    static final int FALL_STEP = 800;
 
     /**
-     * 「更缓慢的下落」开关打开后，每个参考帧（30fps）保留的比例。 默认关着，保持原版每帧 800 的回落。
+     * 「更缓慢的下落」开关打开后，每个参考帧（30fps）保留的比例。
+     * 默认关着，保持原版每帧 800 的回落。
      */
     static final float FALL_DECAY = 0.95f;
 
@@ -40,20 +41,11 @@ public final class WaveScene extends AudioVisBase {
 
     private static final String PREF_SYMMETRY = "vis3_symmetry";
     private static final String LEGACY_PREF_KALEIDOSCOPE = "vis3_kaleidoscope";
-    private static final String PREF_SINGLE_BAR_MODE = "vis3_single_bar_mode";
-
-    private static final float BASE_BAR_HALF_HEIGHT = 12f;
-    private static final float MAX_EXTRA_BAR_HALF_HEIGHT = 240f;
-    private static final float DRAG_ATTACK_SPEED = 18f;
-    private static final float RELEASE_DECAY_RATE = 6.5f;
 
     /** 多彩渐变（musicvis_recolor_mode = multicolor）：依赖着色开关，默认关闭。 */
     volatile boolean mMultiColorEnabled;
 
     float mMultiColorPhase = 0f;
-
-    /** 独立单条平滑柱模式（默认关闭，保持 AOSP 原版 FFT/PCM 行为）。 */
-    volatile boolean mSingleBarMode = false;
 
     enum Symmetry {
         NONE(0),
@@ -113,11 +105,6 @@ public final class WaveScene extends AudioVisBase {
     /** 上一帧的时间戳；-1 表示还没跑过第一帧。 */
     private long mLastUpdateMs = -1L;
 
-    // Single-bar touch-drag & exponential decay state
-    private volatile boolean mDragging = false;
-    private volatile float mTargetLevel = 0f;
-    private float mCurrentLevel = 0f;
-
     int fadeoutcounter = 0;
     int fadeincounter = 0;
     int wave1pos = 0, wave1amp = 0;
@@ -134,33 +121,34 @@ public final class WaveScene extends AudioVisBase {
     int mIdleMode = IDLE_WAVE;
 
     // Synthetic-data state (idle modes simulate/flat)
-    private static final int VOICE_COUNT = 14;
-    private static final int NOTE_POOL = 12;
+    private static final int VOICE_COUNT = 14; // PCM voices
+    private static final int NOTE_POOL =
+            12; // FFT concurrent note bumps (wide bursts + narrow notes)
     private final Random mSynthRand = new Random();
-    private int[] mSynthData;
-    private float mPcmFrame = 0f;
-    private float mPcmEnergy = 0.9f;
+    private int[] mSynthData; // scene-owned scratch; aliased by mVizData while idle-simulating
+    private float mPcmFrame = 0f; // PCM: global frame counter
+    private float mPcmEnergy = 0.9f; // PCM: global energy (slow random walk)
     private float mPcmEnergyTarget = 0.9f;
     private int mPcmEnergyTimer = 0;
-    private float mPcmBeatEnv = 0f;
+    private float mPcmBeatEnv = 0f; // PCM: beat envelope 0..1
     private int mPcmBeatTimer = 0;
-    private float[] mVoicePhase;
-    private float[] mVoiceAmp;
-    private float[] mVoiceAmpTarget;
-    private float[] mVoiceFreq;
-    private float mFftFrame = 0f;
-    private float mFftEnergy = 0.8f;
+    private float[] mVoicePhase; // PCM: per-voice phase (radians)
+    private float[] mVoiceAmp; // PCM: per-voice amplitude
+    private float[] mVoiceAmpTarget; // PCM: per-voice random-walk target
+    private float[] mVoiceFreq; // PCM: per-voice phase step per sample
+    private float mFftFrame = 0f; // FFT: global frame counter
+    private float mFftEnergy = 0.8f; // FFT: global energy (slow random walk)
     private float mFftEnergyTarget = 0.8f;
     private int mFftEnergyTimer = 0;
-    private float mFftBeatEnv = 0f;
+    private float mFftBeatEnv = 0f; // FFT: beat envelope 0..1
     private int mFftBeatTimer = 0;
-    private float[] mBinDrift;
-    private int mPcmRetuneTimer = 0;
-    private int[] mNoteBin;
-    private float[] mNoteAmp;
-    private float[] mNoteWidth;
-    private float[] mNoteDecay;
-    private float[] mSynthPhase;
+    private float[] mBinDrift; // FFT: per-bin independent drift (-1..1)
+    private int mPcmRetuneTimer = 0; // PCM: frames until next voice retune
+    private int[] mNoteBin; // FFT: note pool — bin center
+    private float[] mNoteAmp; // FFT: note pool — amplitude (0 = free)
+    private float[] mNoteWidth; // FFT: note pool — half-width in bins
+    private float[] mNoteDecay; // FFT: note pool — decay per frame
+    private float[] mSynthPhase; // FFT: per-bin rotating phase (radians)
 
     // ---- constructors ----
 
@@ -184,6 +172,8 @@ public final class WaveScene extends AudioVisBase {
 
     @Override
     public void start() {
+        // 重启时重新套用注入的设置。原来这里在未注入时会去读 musicvis2_prefs /
+        // musicvis3_prefs —— 那是插件架构之前的旧文件名，注入既然总会发生，那条路走不到。
         if (mPluginPrefs != null) {
             readPrefs(mPluginPrefs);
         }
@@ -226,10 +216,8 @@ public final class WaveScene extends AudioVisBase {
         else mIdleMode = IDLE_WAVE;
         int sensitivity = safeParseInt(safeGetString(p, "musicvis_beat_sensitivity", "100"), 100);
         mBeatDetector.setSensitivity(sensitivity / 100f);
-        int tweenMs =
-                safeParseInt(
-                        safeGetString(p, "musicvis_beat_tween_ms", "200"),
-                        (int) BeatRotation.DEFAULT_TWEEN_MS);
+        int tweenMs = safeParseInt(safeGetString(p, "musicvis_beat_tween_ms", "200"), (int)
+                BeatRotation.DEFAULT_TWEEN_MS);
         mBeatRotation.setTweenMs(tweenMs);
         String mode = p.getString("musicvis_page_rotation_mode", PageRotation.MODE_LEGACY);
         if (PageRotation.MODE_BEAT.equals(mode) && !PageRotation.MODE_BEAT.equals(mRotationMode)) {
@@ -240,11 +228,8 @@ public final class WaveScene extends AudioVisBase {
         mMultiColorEnabled =
                 isMultiColorMode(mRecolorEnabled, p.getString("musicvis_recolor_mode", "static"));
         if (mMode == Mode.FFT) {
-            mSingleBarMode = p.getBoolean(PREF_SINGLE_BAR_MODE, false);
             setSpectrumBarHeight(safeGetInt(p, PREF_SPECTRUM_BAR_HEIGHT, DEFAULT_BAR_HEIGHT));
             mSymmetry = readSymmetry(p);
-        } else {
-            mSingleBarMode = false;
         }
     }
 
@@ -256,6 +241,7 @@ public final class WaveScene extends AudioVisBase {
     static Symmetry readSymmetry(SharedPreferences prefs) {
         String value = safeGetString(prefs, PREF_SYMMETRY, null);
         if (value == null) {
+            // The engine may start before the settings list writes the new preference.
             return Boolean.TRUE.equals(prefs.getAll().get(LEGACY_PREF_KALEIDOSCOPE))
                     ? Symmetry.KALEIDOSCOPE
                     : Symmetry.NONE;
@@ -286,56 +272,29 @@ public final class WaveScene extends AudioVisBase {
         mPageOffset = xOffset;
     }
 
-    // ---- Optional single-bar touch-drag API (active only in vis3_single_bar_mode) ----
-
-    public void setSingleBarMode(boolean enabled) {
-        mSingleBarMode = (mMode == Mode.FFT) && enabled;
-        if (!mSingleBarMode) {
-            mDragging = false;
-            mTargetLevel = 0f;
-            mCurrentLevel = 0f;
-        }
-    }
-
-    public void onTouchDown(float y, float viewHeight) {
-        if (!mSingleBarMode) return;
-        mDragging = true;
-        mTargetLevel = mapDragToLevel(y, viewHeight);
-    }
-
-    public void onTouchMove(float y, float viewHeight) {
-        if (!mSingleBarMode || !mDragging) return;
-        mTargetLevel = mapDragToLevel(y, viewHeight);
-    }
-
-    public void onTouchUp() {
-        mDragging = false;
-        mTargetLevel = 0f;
-    }
-
-    private static float mapDragToLevel(float y, float viewHeight) {
-        if (viewHeight <= 0f) return 0f;
-        float raw = (viewHeight - y) / viewHeight;
-        return raw < 0f ? 0f : (raw > 1f ? 1f : raw);
-    }
-
     // ---- point data init ----
 
     void initPointData() {
         int outlen = mPointData.length / 8;
         int half = outlen / 2;
         for (int i = 0; i < outlen; i++) {
-            mPointData[i * 8] = i - half;
-            mPointData[i * 8 + 2] = 0f;
-            mPointData[i * 8 + 3] = 0f;
-            mPointData[i * 8 + 4] = i - half;
-            mPointData[i * 8 + 6] = 1.0f;
-            mPointData[i * 8 + 7] = 0f;
+            mPointData[i * 8] = i - half; // start X
+            mPointData[i * 8 + 2] = 0f; // start S
+            mPointData[i * 8 + 3] = 0f; // start T
+            mPointData[i * 8 + 4] = i - half; // end X
+            mPointData[i * 8 + 6] = 1.0f; // end S
+            mPointData[i * 8 + 7] = 0f; // end T
         }
     }
 
     // ---- wave data update ----
 
+    /**
+     * 把相邻两帧的真实间隔换算成「参考帧数」：30fps 下 1 帧 = 1。
+     *
+     * <p>按帧写的速率都乘这个比例，保证每秒的变化量与原版 30fps 相同。
+     * 第一帧按一帧算；间隔为负或异常大时夹住，避免切后台回来一下掉光。
+     */
     private float advanceTime(long nowMs) {
         float scale = frameScale(mLastUpdateMs, nowMs);
         mLastUpdateMs = nowMs;
@@ -356,15 +315,17 @@ public final class WaveScene extends AudioVisBase {
         return dt * REFERENCE_FPS;
     }
 
+    /** 这一帧保留多少：0.95 的「参考帧数」次方，60fps 下每帧约 0.975。 */
     static float fallFactor(float frameScale) {
         return (float) Math.pow(FALL_DECAY, frameScale);
     }
 
+    /** 这一帧最多掉多少个分析值（30fps 参考帧下即原版的 800）。 */
     static int fallStep(float frameScale) {
-        int step = Math.round(FALL_STEP * frameScale);
-        return Math.max(0, Math.min(MAX_FALL_STEP, step));
+        return Math.round(FALL_STEP * frameScale);
     }
 
+    /** 这一帧允许落到的最低值：默认原版步进，开「更缓慢的下落」后改用 0.95 衰减。 */
     static int releaseFloor(int oldval, float frameScale, boolean slowFall) {
         return slowFall ? (int) (oldval * fallFactor(frameScale)) : oldval - fallStep(frameScale);
     }
@@ -374,12 +335,6 @@ public final class WaveScene extends AudioVisBase {
         if (mMultiColorEnabled) {
             mMultiColorPhase = (mMultiColorPhase + 0.004f * frameScale) % 1.0f;
         }
-
-        if (mMode == Mode.FFT && mSingleBarMode) {
-            updateSingleBarMode(nowMs, frameScale / REFERENCE_FPS);
-            return;
-        }
-
         int len = 0;
         if (mAudioCapture != null) {
             if (mMode == Mode.PCM) {
@@ -393,6 +348,9 @@ public final class WaveScene extends AudioVisBase {
 
         if (len == 0) {
             if (mIdleMode != IDLE_WAVE) {
+                // simulate/flat: synthesize data and fall through to the normal
+                // PCM/FFT branches so smoothing, analyzer falloff, and log mapping
+                // behave exactly as with real audio.
                 mIdle = 0;
                 len = synthesizeData();
                 if (len == 0) {
@@ -419,7 +377,8 @@ public final class WaveScene extends AudioVisBase {
                 mPointData[i * 8 + 5] = -smoothed * gain;
             }
         } else {
-            len = len / 2;
+            // FFT mode
+            len = len / 2; // bins are in pairs
             if (len > mAnalyzer.length) len = mAnalyzer.length;
             if (mIdle != 0) mIdle = 0;
             float gain = volumeGain();
@@ -449,6 +408,7 @@ public final class WaveScene extends AudioVisBase {
             int width = Math.min(mWidth, outlen);
             int skip = (outlen - width) / 2;
 
+            // Logarithmic bin-to-bar mapping
             for (int i = 0; i < width; i++) {
                 double frac = (double) i / width;
                 int binIdx = (int) (Math.pow(frac, 1.5) * (len - 1));
@@ -457,6 +417,7 @@ public final class WaveScene extends AudioVisBase {
                 float val = mAnalyzer[binIdx] / 8f;
                 if (val < 1f && val > -1f) val = 1f;
                 int idx = (i + skip) * 8;
+                // 增益乘在**渲染量**上（mAnalyzer 已经平方过，这里再乘就落在线性档位上）
                 mPointData[idx + 1] = val * gain;
                 mPointData[idx + 5] = -val * gain;
             }
@@ -468,35 +429,6 @@ public final class WaveScene extends AudioVisBase {
         updateBeatAngle(nowMs);
     }
 
-    private void updateSingleBarMode(long nowMs, float dt) {
-        if (mDragging) {
-            float k = Math.min(1f, DRAG_ATTACK_SPEED * dt);
-            mCurrentLevel += (mTargetLevel - mCurrentLevel) * k;
-        } else {
-            float decay = 1f - (float) Math.exp(-RELEASE_DECAY_RATE * dt);
-            mCurrentLevel += (0f - mCurrentLevel) * decay;
-            if (mCurrentLevel < 0.0005f) mCurrentLevel = 0f;
-        }
-
-        float halfHeight =
-                (BASE_BAR_HALF_HEIGHT + mCurrentLevel * MAX_EXTRA_BAR_HALF_HEIGHT)
-                        * mSpectrumBarScale
-                        * volumeGain();
-
-        int outlen = mPointData.length / 8;
-        int half = outlen / 2;
-        for (int i = 0; i < outlen; i++) {
-            int idx = i * 8;
-            mPointData[idx] = i - half;
-            mPointData[idx + 1] = halfHeight;
-            mPointData[idx + 4] = i - half;
-            mPointData[idx + 5] = -halfHeight;
-        }
-        mIdle = 0;
-        mWaveCounter++;
-        updateBeatAngle(nowMs);
-    }
-
     private boolean isBeatMode() {
         return PageRotation.MODE_BEAT.equals(mRotationMode);
     }
@@ -505,6 +437,10 @@ public final class WaveScene extends AudioVisBase {
         if (isBeatMode()) mBeatAngle = mBeatRotation.update(nowMs);
     }
 
+    /**
+     * 低频段（前 1/8 组 bin，最多 64 组）的频谱通量：只累加相邻帧的上升量。
+     * 稳态低音不会被当成节拍，鼓点这类瞬态才有明显峰值。
+     */
     private float lowFrequencyFlux(int bins) {
         int low = Math.min(Math.min(bins, mPreviousLowBins.length), Math.max(8, bins / 8));
         float flux = 0f;
@@ -521,6 +457,17 @@ public final class WaveScene extends AudioVisBase {
         return flux / Math.max(1, low - 1);
     }
 
+    /**
+     * Fills mVizData with synthetic music-like data and returns len in the same
+     * units as the getFormattedData() path: PCM = sample count (capSize),
+     * FFT = half the array length (matching the halving done before the
+     * {@code len == 0} check). Writes into scene-owned scratch (never the
+     * capture thread's buffer) and aliases mVizData onto it.
+     * <p>
+     * The synthesis mimics real music rather than pure tones: PCM is a dense
+     * noise + multi-voice wave with slow energy drift and beats; FFT is a pool
+     * of independently decaying spectral notes over a jagged bass-heavy floor.
+     */
     int synthesizeData() {
         int expected = (mAudioCapture != null) ? mAudioCapture.getSize() : getAudioCaptureSize();
         if (expected <= 0) return 0;
@@ -540,12 +487,13 @@ public final class WaveScene extends AudioVisBase {
         mVizData = mSynthData;
 
         if (mIdleMode == IDLE_FLAT) {
-            Arrays.fill(mSynthData, 0);
+            java.util.Arrays.fill(mSynthData, 0);
             return (mMode == Mode.PCM) ? expected : expected / 2;
         }
         return (mMode == Mode.PCM) ? synthesizePcm(expected) : synthesizeFft(expected);
     }
 
+    /** Music-like synthetic PCM: dense noise texture + drifting voices + beats. */
     private int synthesizePcm(int expected) {
         mPcmFrame += 1f;
         if (mVoicePhase == null) {
@@ -554,10 +502,12 @@ public final class WaveScene extends AudioVisBase {
             mVoiceAmpTarget = new float[VOICE_COUNT];
             mVoiceFreq = new float[VOICE_COUNT];
             for (int k = 0; k < VOICE_COUNT; k++) {
+                // bass-heavy spread of phase steps (cycles per sample)
                 mVoiceFreq[k] = 0.002f + mSynthRand.nextFloat() * mSynthRand.nextFloat() * 0.15f;
                 mVoiceAmp[k] = mVoiceAmpTarget[k] = 10f + mSynthRand.nextFloat() * 20f;
             }
         }
+        // retune some voices every ~5-10s — changes the wave character over time
         if (--mPcmRetuneTimer <= 0) {
             mPcmRetuneTimer = 300 + mSynthRand.nextInt(300);
             for (int k = 0; k < VOICE_COUNT; k++) {
@@ -567,16 +517,19 @@ public final class WaveScene extends AudioVisBase {
                 }
             }
         }
+        // global energy random walk (phrase-level dynamics)
         if (--mPcmEnergyTimer <= 0) {
             mPcmEnergyTimer = 80 + mSynthRand.nextInt(120);
             mPcmEnergyTarget = 0.6f + mSynthRand.nextFloat() * 0.9f;
         }
         mPcmEnergy += (mPcmEnergyTarget - mPcmEnergy) * 0.05f;
+        // beat pulse
         if (--mPcmBeatTimer <= 0) {
             mPcmBeatTimer = 55 + mSynthRand.nextInt(130);
             mPcmBeatEnv = 1f;
         }
         mPcmBeatEnv *= 0.9f;
+        // voice amplitude drift
         for (int k = 0; k < VOICE_COUNT; k++) {
             if (mSynthRand.nextFloat() < 0.08f) {
                 mVoiceAmpTarget[k] = 8f + mSynthRand.nextFloat() * 26f;
@@ -587,8 +540,9 @@ public final class WaveScene extends AudioVisBase {
         float env = (0.4f + 0.6f * mPcmEnergy) * (1f + 0.7f * mPcmBeatEnv);
         float frame = mPcmFrame;
         for (int i = 0; i < expected; i++) {
+            // dense deterministic noise — the "audio texture" that reads as real
             float n = (float) Math.sin(i * 12.9898 + frame * 1.31) * 43758.5453f;
-            n = n - (float) Math.floor(n);
+            n = n - (float) Math.floor(n); // 0..1 hash
             float v = (n * 2f - 1f) * 24f * env;
             float vsum = 0f;
             for (int k = 0; k < VOICE_COUNT; k++) {
@@ -596,15 +550,12 @@ public final class WaveScene extends AudioVisBase {
                 vsum += mVoiceAmp[k] * (float) Math.sin(mVoicePhase[k]);
             }
             v += vsum * env;
-            v += mPcmBeatEnv * 70f * (float) Math.sin(i * 0.024f + frame * 0.7f);
-            float spat =
-                    0.62f
-                            + 0.38f
-                                    * (0.6f * (float) Math.sin(i * 0.0031f + frame * 0.033f)
-                                            + 0.4f
-                                                    * (float)
-                                                            Math.sin(
-                                                                    i * 0.0077f - frame * 0.021f));
+            v += mPcmBeatEnv * 70f * (float) Math.sin(i * 0.024f + frame * 0.7f); // bass drum
+            // traveling amplitude "loud spot" — breaks the uniform texture
+            float spat = 0.62f
+                    + 0.38f
+                            * (0.6f * (float) Math.sin(i * 0.0031f + frame * 0.033f)
+                                    + 0.4f * (float) Math.sin(i * 0.0077f - frame * 0.021f));
             v *= spat;
             int s = (int) v;
             if (s > 127) s = 127;
@@ -614,6 +565,11 @@ public final class WaveScene extends AudioVisBase {
         return expected;
     }
 
+    /**
+     * Music-like synthetic FFT: wide-band beat bursts (12-32% of the spectrum,
+     * long sustain) + narrow notes, over a calm floor where each bar drifts
+     * independently — no lockstep motion.
+     */
     private int synthesizeFft(int expected) {
         int bins = expected / 2;
         mFftFrame += 1f;
@@ -621,17 +577,20 @@ public final class WaveScene extends AudioVisBase {
             mBinDrift = new float[bins];
             for (int i = 0; i < bins; i++) mBinDrift[i] = mSynthRand.nextFloat() * 2f - 1f;
         }
+        // global energy random walk (weak — the floor stays calm between bursts)
         if (--mFftEnergyTimer <= 0) {
             mFftEnergyTimer = 120 + mSynthRand.nextInt(160);
             mFftEnergyTarget = 0.8f + mSynthRand.nextFloat() * 0.5f;
         }
         mFftEnergy += (mFftEnergyTarget - mFftEnergy) * 0.02f;
+        // beat pulse — long sustain so bursts read as music, not blips
         if (--mFftBeatTimer <= 0) {
             mFftBeatTimer = 55 + mSynthRand.nextInt(160);
             mFftBeatEnv = 1f;
         }
         mFftBeatEnv *= 0.935f;
 
+        // on the beat's first frames: 2-3 WIDE-band bursts
         if (mFftBeatEnv > 0.92f) {
             int bursts = 2 + (mSynthRand.nextFloat() < 0.5f ? 1 : 0);
             for (int s = 0; s < bursts; s++) {
@@ -645,22 +604,28 @@ public final class WaveScene extends AudioVisBase {
                 mNoteDecay[slot] = 0.93f + mSynthRand.nextFloat() * 0.03f;
             }
         }
+        // narrow notes in between — the individual moving peaks
         if (mSynthRand.nextFloat() < 0.8f) spawnNarrowNote(bins);
         if (mSynthRand.nextFloat() < 0.3f) spawnNarrowNote(bins);
 
+        // decay pool
         for (int k = 0; k < NOTE_POOL; k++) {
             if (mNoteAmp[k] >= 1f) {
                 mNoteAmp[k] *= mNoteDecay[k];
                 if (mNoteAmp[k] < 1f) mNoteAmp[k] = 0f;
             }
         }
+        // per-bin synthesis; indices 0/1 (DC/Nyquist) are never read by the analyzer
         for (int i = 1; i < bins; i++) {
+            // each bar drifts independently — no lockstep floor
             mBinDrift[i] += (mSynthRand.nextFloat() * 2f - 1f) * 0.14f - mBinDrift[i] * 0.03f;
             float f = (float) i / bins;
+            // quadratic floor so the (i/16+1) gain doesn't inflate high bins into
+            // a visible resting bar line; rests at ~1-4 units (near-invisible)
             float mag =
                     (4.2f * (1f - f) * (1f - f) + 0.8f) * (1f + 0.25f * mBinDrift[i]) * mFftEnergy;
             if (f < 0.3f) {
-                mag += mFftBeatEnv * 20f * (1f - f / 0.3f);
+                mag += mFftBeatEnv * 20f * (1f - f / 0.3f); // kick region pulses with the beat
             }
             for (int k = 0; k < NOTE_POOL; k++) {
                 if (mNoteAmp[k] < 1f) continue;
@@ -683,6 +648,7 @@ public final class WaveScene extends AudioVisBase {
         return expected / 2;
     }
 
+    /** @return a free note-pool slot, or -1 if the pool is full */
     private int freeNoteSlot() {
         for (int k = 0; k < NOTE_POOL; k++) {
             if (mNoteAmp[k] < 1f) return k;
@@ -690,6 +656,7 @@ public final class WaveScene extends AudioVisBase {
         return -1;
     }
 
+    /** Spawn a narrow (2-6 bin) note, bass-weighted half the time. */
     private void spawnNarrowNote(int bins) {
         int slot = freeNoteSlot();
         if (slot < 0) return;
@@ -706,6 +673,11 @@ public final class WaveScene extends AudioVisBase {
         mNoteDecay[slot] = 0.90f + mSynthRand.nextFloat() * 0.05f;
     }
 
+    /**
+     * Process externally-supplied PCM data directly (used by ManyScene).
+     * @param data  raw PCM samples
+     * @param len   number of samples to process
+     */
     void updateWaveDataFromArray(int[] data, int len) {
         if (len == 0) {
             if (mIdle == 0) mIdle = 1;
@@ -750,9 +722,6 @@ public final class WaveScene extends AudioVisBase {
     // ---- idle / fade ----
 
     void applyIdleAndFade() {
-        if (mMode == Mode.FFT && mSingleBarMode) {
-            return;
-        }
         int width = mWidth;
         if (width > 1024) width = 1024;
         int skip = (1024 - width) / 2;
@@ -785,14 +754,12 @@ public final class WaveScene extends AudioVisBase {
                     lastWaveCounter = mWaveCounter;
                     for (int i = skip; i < end; i++) {
                         float val = Math.abs(mPointData[i * 8 + 1]);
-                        mPointData[i * 8 + 1] =
-                                (val * (FADEIN_LENGTH - fadeincounter)
-                                                + idleWave[i * 8 + 1] * fadeincounter)
-                                        / FADEIN_LENGTH;
-                        mPointData[i * 8 + 5] =
-                                (-val * (FADEIN_LENGTH - fadeincounter)
-                                                + idleWave[i * 8 + 5] * fadeincounter)
-                                        / FADEIN_LENGTH;
+                        mPointData[i * 8 + 1] = (val * (FADEIN_LENGTH - fadeincounter)
+                                        + idleWave[i * 8 + 1] * fadeincounter)
+                                / FADEIN_LENGTH;
+                        mPointData[i * 8 + 5] = (-val * (FADEIN_LENGTH - fadeincounter)
+                                        + idleWave[i * 8 + 5] * fadeincounter)
+                                / FADEIN_LENGTH;
                     }
                 }
                 fadeincounter--;
@@ -814,14 +781,10 @@ public final class WaveScene extends AudioVisBase {
         if (skip < 0) skip = 0;
         int end = 1024 - skip;
         for (int i = skip; i < end; i++) {
-            float val =
-                    (float)
-                            (Math.sin(0.013f * (wave1pos + i)) * amp1
-                                    + Math.sin(0.029f * (wave2pos + i)) * amp2);
-            float off =
-                    (float)
-                            (Math.sin(0.005f * (wave3pos + i)) * amp3
-                                    + Math.sin(0.017f * (wave4pos + i)) * amp4);
+            float val = (float) (Math.sin(0.013f * (wave1pos + i)) * amp1
+                    + Math.sin(0.029f * (wave2pos + i)) * amp2);
+            float off = (float) (Math.sin(0.005f * (wave3pos + i)) * amp3
+                    + Math.sin(0.017f * (wave4pos + i)) * amp4);
             if (val < 2f && val > -2f) val = 2f;
             points[i * 8 + 1] = val + off;
             points[i * 8 + 5] = -val + off;
@@ -838,6 +801,7 @@ public final class WaveScene extends AudioVisBase {
 
     // ---- buffer building ----
 
+    /** Build mPositions[] and mTexCoords[] from mPointData (no GL calls). */
     void updateBuffers() {
         for (int i = 0; i < LINE_COUNT; i++) {
             int base = i * 8;
@@ -854,10 +818,12 @@ public final class WaveScene extends AudioVisBase {
         }
     }
 
+    /** Apply the standalone Spectrum setting after projection and vertex positions are updated. */
     void applySpectrumBarHeight(Symmetry symmetry) {
         float scale = mSpectrumBarScale;
-        if (mMode != Mode.FFT || mSingleBarMode || scale == 1f) return;
+        if (mMode != Mode.FFT || scale == 1f) return;
 
+        // A bar's world Y projects onto both screen axes when the scene rotates.
         float clipUnitsPerBarUnit = 0f;
         if (symmetry == Symmetry.NONE) {
             clipUnitsPerBarUnit = barClipScale(mMvp);
@@ -866,10 +832,9 @@ public final class WaveScene extends AudioVisBase {
                 clipUnitsPerBarUnit = Math.max(clipUnitsPerBarUnit, barClipScale(mSymmetryMvps[i]));
             }
         }
-        float maxHalfHeight =
-                scale < 1f && clipUnitsPerBarUnit > 0f
-                        ? scale / clipUnitsPerBarUnit
-                        : Float.POSITIVE_INFINITY;
+        float maxHalfHeight = scale < 1f && clipUnitsPerBarUnit > 0f
+                ? scale / clipUnitsPerBarUnit
+                : Float.POSITIVE_INFINITY;
         for (int i = 1; i < mPositions.length; i += 2) {
             float scaled = mPositions[i] * scale;
             mPositions[i] = Math.copySign(Math.min(Math.abs(scaled), maxHalfHeight), scaled);
@@ -880,12 +845,17 @@ public final class WaveScene extends AudioVisBase {
         return Math.max(Math.abs(matrix[4]), Math.abs(matrix[5]));
     }
 
+    /**
+     * Build mAdjustData[] from HSL state, or a scrolling rainbow gradient when multicolor is on.
+     *
+     * <p>Multicolor off 时与原版逐值一致：未着色写 -1，着色时整条波形同一组 h/s/v。
+     */
     void updateAdjustBuffer() {
         float baseHue = mRecolorEnabled ? mHue : 0f;
         float sat = mRecolorEnabled ? mSaturation : 1f;
         float val = mRecolorEnabled ? mBrightness : 1f;
 
-        if (!mMultiColorEnabled || mSingleBarMode) {
+        if (!mMultiColorEnabled) {
             float h = mRecolorEnabled ? mHue : -1f;
             for (int i = 0; i < LINE_COUNT * 2; i++) {
                 int b = i * 3;
@@ -896,6 +866,7 @@ public final class WaveScene extends AudioVisBase {
             return;
         }
 
+        // Spectrum spread across the 1024 bars + gentle scrolling phase + amplitude boost.
         float spread = (mMode == Mode.FFT) ? 1.25f : 1.0f;
         for (int i = 0; i < LINE_COUNT; i++) {
             float norm = (float) i / (LINE_COUNT - 1);
@@ -943,14 +914,10 @@ public final class WaveScene extends AudioVisBase {
         Mat4.orthoM(mProj, left, right, bottom, top, -1f, 1f);
 
         String rotationMode = mRotationMode;
-        float rotation =
-                PageRotation.MODE_BEAT.equals(rotationMode)
-                        ? mBeatAngle
-                        : PageRotation.degrees(
-                                mPageOffset,
-                                mScrollStep,
-                                mMode == Mode.FFT ? 360f : 180f,
-                                rotationMode);
+        float rotation = PageRotation.MODE_BEAT.equals(rotationMode)
+                ? mBeatAngle
+                : PageRotation.degrees(
+                        mPageOffset, mScrollStep, mMode == Mode.FFT ? 360f : 180f, rotationMode);
         if (symmetry == Symmetry.X) {
             buildXMvps(rotation);
             return;
@@ -961,6 +928,8 @@ public final class WaveScene extends AudioVisBase {
             return;
         }
 
+        // 基准比例默认是 AOSP 的 0.004165f(≈2/480，竖屏恒有约 480 条可见、其余在屏外)；
+        // 打开 musicvis_fit_screen 后按屏幕短边缩放，采样与物理像素约 1:1。见 AudioVisBase#baseScale。
         float scale =
                 baseScale() * (1.0f + 2f * Math.abs((float) Math.sin(Math.toRadians(rotation))));
         Mat4.setIdentityM(mModel);
@@ -973,6 +942,7 @@ public final class WaveScene extends AudioVisBase {
     private void buildXMvps(float rotation) {
         float sweep = 45f + rotation;
         float base = baseScale();
+        // The populated FFT bars are centred and may occupy fewer than LINE_COUNT samples.
         int lastSampleX = Math.max(1, Math.min(mWidth, LINE_COUNT) / 2 - 1);
         for (int i = 0; i < Symmetry.X.copies; i++) {
             float[] model = mSymmetryModel;
@@ -981,12 +951,19 @@ public final class WaveScene extends AudioVisBase {
             Mat4.rotateM(model, angle, 0f, 0f, 1f);
             float clipX = Math.abs(mProj[0] * model[0]);
             float clipY = Math.abs(mProj[5] * model[1]);
+            // Fit the band along its axis while keeping the spectrum amplitude independent.
             float edgeScale = 1f / (Math.max(clipX, clipY) * lastSampleX);
             Mat4.scaleM(model, Math.max(base, edgeScale), base, 1f);
             Mat4.multiplyMM(mSymmetryMvps[i], mProj, model);
         }
     }
 
+    /**
+     * 围绕翻页或节拍角度布置频谱带，每条带叠加自身和左右镜像。
+     *
+     * <p>频谱数据本身关于水平轴对称（每根柱子同时画 +v 与 -v），因此再加左右镜像
+     * 就得到对称图案。默认按对角线铺满；「显示更多采样」使用短边采样比例。
+     */
     private void buildSymmetryMvps(Symmetry symmetry, float rotation) {
         float aspect = (float) Math.max(mWidth, mHeight) / (float) Math.min(mWidth, mHeight);
         float diagonal = 2f * (float) Math.sqrt(1f + aspect * aspect);
