@@ -2,16 +2,13 @@ package com.reandroid.wallpaper.musicvis;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-
 import com.reandroid.utils.Mat4;
-
 import java.util.Arrays;
 import java.util.Random;
 
 /**
- * Pure-logic vis3 (FFT) single-bar scene with legacy compatibility members
- * so external callers and checks do not fail compilation.
- * Has ZERO GL imports.
+ * Pure-logic vis3 (FFT) single-bar scene with legacy compatibility members so external callers and
+ * checks do not fail compilation. Has ZERO GL imports.
  */
 public final class WaveScene extends AudioVisBase {
     public enum Mode {
@@ -25,7 +22,8 @@ public final class WaveScene extends AudioVisBase {
     private static final int FADEIN_LENGTH = 15;
 
     static final float REFERENCE_FPS = 30f;
-    static final int FALL_STEP = 800;
+    static final int MAX_FALL_STEP = 800;
+    static final int FALL_STEP = MAX_FALL_STEP;
     static final float FALL_DECAY = 0.95f;
 
     private static final String PREF_SPECTRUM_BAR_HEIGHT = "musicvis_spectrum_bar_height";
@@ -176,9 +174,10 @@ public final class WaveScene extends AudioVisBase {
 
         int sensitivity = safeParseInt(safeGetString(p, "musicvis_beat_sensitivity", "100"), 100);
         mBeatDetector.setSensitivity(sensitivity / 100f);
-        int tweenMs = safeParseInt(
-                safeGetString(p, "musicvis_beat_tween_ms", "200"),
-                (int) BeatRotation.DEFAULT_TWEEN_MS);
+        int tweenMs =
+                safeParseInt(
+                        safeGetString(p, "musicvis_beat_tween_ms", "200"),
+                        (int) BeatRotation.DEFAULT_TWEEN_MS);
         mBeatRotation.setTweenMs(tweenMs);
 
         String mode = p.getString("musicvis_page_rotation_mode", PageRotation.MODE_LEGACY);
@@ -288,7 +287,8 @@ public final class WaveScene extends AudioVisBase {
     }
 
     static int fallStep(float frameScale) {
-        return Math.round(FALL_STEP * frameScale);
+        int step = Math.round(FALL_STEP * frameScale);
+        return Math.max(0, Math.min(MAX_FALL_STEP, step));
     }
 
     static int releaseFloor(int oldval, float frameScale, boolean slowFall) {
@@ -321,9 +321,10 @@ public final class WaveScene extends AudioVisBase {
             mVizData = mAudioCapture.getFormattedData(1, 1);
         }
 
-        float halfHeight = (BASE_BAR_HALF_HEIGHT + mCurrentLevel * MAX_EXTRA_BAR_HALF_HEIGHT)
-                * mSpectrumBarScale
-                * volumeGain();
+        float halfHeight =
+                (BASE_BAR_HALF_HEIGHT + mCurrentLevel * MAX_EXTRA_BAR_HALF_HEIGHT)
+                        * mSpectrumBarScale
+                        * volumeGain();
 
         int outlen = mPointData.length / 8;
         int half = outlen / 2;
@@ -377,7 +378,11 @@ public final class WaveScene extends AudioVisBase {
             return expected / 2;
         }
         for (int i = 0; i < expected; i++) {
-            mSynthData[i] = (int) (Math.sin(i * 0.05 + mWaveCounter * 0.1) * 16 * (0.5f + mSynthRand.nextFloat() * 0.5f));
+            mSynthData[i] =
+                    (int)
+                            (Math.sin(i * 0.05 + mWaveCounter * 0.1)
+                                    * 16
+                                    * (0.5f + mSynthRand.nextFloat() * 0.5f));
         }
         return expected / 2;
     }
@@ -448,9 +453,10 @@ public final class WaveScene extends AudioVisBase {
         }
         Mat4.orthoM(mProj, left, right, bottom, top, -1f, 1f);
 
-        float rotation = PageRotation.MODE_BEAT.equals(mRotationMode)
-                ? mBeatAngle
-                : PageRotation.degrees(mPageOffset, mScrollStep, 360f, mRotationMode);
+        float rotation =
+                PageRotation.MODE_BEAT.equals(mRotationMode)
+                        ? mBeatAngle
+                        : PageRotation.degrees(mPageOffset, mScrollStep, 360f, mRotationMode);
 
         if (symmetry == Symmetry.X) {
             buildXMvps(rotation);
@@ -462,7 +468,8 @@ public final class WaveScene extends AudioVisBase {
             return;
         }
 
-        float scale = baseScale() * (1.0f + 2f * Math.abs((float) Math.sin(Math.toRadians(rotation))));
+        float scale =
+                baseScale() * (1.0f + 2f * Math.abs((float) Math.sin(Math.toRadians(rotation))));
         Mat4.setIdentityM(mModel);
         Mat4.rotateM(mModel, rotation, 0f, 0f, 1f);
         Mat4.scaleM(mModel, scale, scale, scale);
