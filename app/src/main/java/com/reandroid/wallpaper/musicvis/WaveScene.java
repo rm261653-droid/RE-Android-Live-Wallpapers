@@ -7,8 +7,8 @@ import java.util.Arrays;
 import java.util.Random;
 
 /**
- * Pure-logic vis3 (FFT) single-bar scene with legacy compatibility members so external callers and
- * checks do not fail compilation. Has ZERO GL imports.
+ * Pure-logic waveform scene for vis2 (PCM) and vis3 (FFT). Contains ALL data processing, idle/fade,
+ * buffer building, and MVP computation. Has ZERO GL imports.
  */
 public final class WaveScene extends AudioVisBase {
     public enum Mode {
@@ -21,26 +21,39 @@ public final class WaveScene extends AudioVisBase {
     private static final float FADEOUT_FACTOR = 0.95f;
     private static final int FADEIN_LENGTH = 15;
 
+    /** 原版按 30fps 写；所有按帧的速率都按这个参考帧归一。 */
     static final float REFERENCE_FPS = 30f;
+
+    /** 原版每帧最多掉多少个分析值（30fps 一帧），上限固定不超过 800。 */
     static final int MAX_FALL_STEP = 800;
+
     static final int FALL_STEP = MAX_FALL_STEP;
+
+    /**
+     * 「更缓慢的下落」开关打开后，每个参考帧（30fps）保留的比例。 默认关着，保持原版每帧 800 的回落。
+     */
     static final float FALL_DECAY = 0.95f;
 
     private static final String PREF_SPECTRUM_BAR_HEIGHT = "musicvis_spectrum_bar_height";
     private static final int DEFAULT_BAR_HEIGHT = 100;
+    private volatile float mSpectrumBarScale = 1f;
 
     private static final String PREF_SYMMETRY = "vis3_symmetry";
     private static final String LEGACY_PREF_KALEIDOSCOPE = "vis3_kaleidoscope";
+    private static final String PREF_SINGLE_BAR_MODE = "vis3_single_bar_mode";
 
     private static final float BASE_BAR_HALF_HEIGHT = 12f;
     private static final float MAX_EXTRA_BAR_HALF_HEIGHT = 240f;
     private static final float DRAG_ATTACK_SPEED = 18f;
     private static final float RELEASE_DECAY_RATE = 6.5f;
 
-    volatile boolean mMultiColorEnabled = false;
+    /** 多彩渐变（musicvis_recolor_mode = multicolor）：依赖着色开关，默认关闭。 */
+    volatile boolean mMultiColorEnabled;
+
     float mMultiColorPhase = 0f;
 
-    private volatile float mSpectrumBarScale = 1f;
+    /** 独立单条平滑柱模式（默认关闭，保持 AOSP 原版 FFT/PCM 行为）。 */
+    volatile boolean mSingleBarMode = false;
 
     enum Symmetry {
         NONE(0),
@@ -65,7 +78,7 @@ public final class WaveScene extends AudioVisBase {
 
     final Mode mMode;
 
-    // Output buffers read by the GL renderer
+    // Wave data — GL renderer reads these arrays after update
     final float[] mPointData = new float[LINE_COUNT * 8];
     final float[] mPositions = new float[LINE_COUNT * 2 * 2];
     final float[] mTexCoords = new float[LINE_COUNT * 2 * 2];
@@ -76,20 +89,34 @@ public final class WaveScene extends AudioVisBase {
     final float[] mModel = new float[16];
     final float[] mMvp = new float[16];
 
-    // Legacy compatibility state retained for callers/tests
+    // Idle / fade state
     int mIdle = 0;
     int mWaveCounter = 0;
-    private float mBeatAngle = 0f;
-    private volatile float mPageOffset = 0f;
+    private float mBeatAngle;
+    private volatile float mPageOffset;
+    /** 桌面每页的偏移步长；{@code <= 0} 表示还没收到，或桌面不随屏滚动。 */
     private volatile float mScrollStep = -1f;
+    /** 翻页旋转模式；默认原版整圈，见 {@link PageRotation}。 */
     volatile String mRotationMode = PageRotation.MODE_LEGACY;
-    boolean mSlowFall = false;
+
+    /** 「更缓慢的下落」开关；默认关，保持原版每帧 800 的回落。 */
+    boolean mSlowFall;
 
     private final BeatDetector mBeatDetector = new BeatDetector();
     private final BeatRotation mBeatRotation = new BeatRotation();
+    /** 上一帧的低频 bin，用于算频谱通量。 */
     private final float[] mPreviousLowBins = new float[64];
-    private boolean mFluxPrimed = false;
+
+    /** 通量需要上一帧做基准；切换进节拍模式后的第一帧只填基准，不判节拍。 */
+    private boolean mFluxPrimed;
+
+    /** 上一帧的时间戳；-1 表示还没跑过第一帧。 */
     private long mLastUpdateMs = -1L;
+
+    // Single-bar touch-drag & exponential decay state
+    private volatile boolean mDragging = false;
+    private volatile float mTargetLevel = 0f;
+    private float mCurrentLevel = 0f;
 
     int fadeoutcounter = 0;
     int fadeincounter = 0;
@@ -100,22 +127,46 @@ public final class WaveScene extends AudioVisBase {
     final float[] idleWave = new float[8192];
     int lastWaveCounter = 0;
 
+    // ---- idle mode ----
     private static final int IDLE_WAVE = 0;
     private static final int IDLE_SIMULATE = 1;
     private static final int IDLE_FLAT = 2;
     int mIdleMode = IDLE_WAVE;
 
+    // Synthetic-data state (idle modes simulate/flat)
+    private static final int VOICE_COUNT = 14;
+    private static final int NOTE_POOL = 12;
     private final Random mSynthRand = new Random();
     private int[] mSynthData;
+    private float mPcmFrame = 0f;
+    private float mPcmEnergy = 0.9f;
+    private float mPcmEnergyTarget = 0.9f;
+    private int mPcmEnergyTimer = 0;
+    private float mPcmBeatEnv = 0f;
+    private int mPcmBeatTimer = 0;
+    private float[] mVoicePhase;
+    private float[] mVoiceAmp;
+    private float[] mVoiceAmpTarget;
+    private float[] mVoiceFreq;
+    private float mFftFrame = 0f;
+    private float mFftEnergy = 0.8f;
+    private float mFftEnergyTarget = 0.8f;
+    private int mFftEnergyTimer = 0;
+    private float mFftBeatEnv = 0f;
+    private int mFftBeatTimer = 0;
+    private float[] mBinDrift;
+    private int mPcmRetuneTimer = 0;
+    private int[] mNoteBin;
+    private float[] mNoteAmp;
+    private float[] mNoteWidth;
+    private float[] mNoteDecay;
+    private float[] mSynthPhase;
 
-    // Interactive vis3 single-bar drag & decay state
-    private volatile boolean mDragging = false;
-    private volatile float mTargetLevel = 0f;
-    private float mCurrentLevel = 0f;
+    // ---- constructors ----
 
     WaveScene(int width, int height, Mode mode, Context context) {
         super(width, height, context);
-        mMode = (mode == null) ? Mode.FFT : mode;
+        mMode = mode;
         initPointData();
     }
 
@@ -123,12 +174,12 @@ public final class WaveScene extends AudioVisBase {
 
     @Override
     protected int getAudioType() {
-        return AudioCapture.TYPE_FFT;
+        return (mMode == Mode.FFT) ? AudioCapture.TYPE_FFT : AudioCapture.TYPE_PCM;
     }
 
     @Override
     protected int getAudioCaptureSize() {
-        return mFftSize;
+        return (mMode == Mode.FFT) ? mFftSize : 1024;
     }
 
     @Override
@@ -136,13 +187,15 @@ public final class WaveScene extends AudioVisBase {
         if (mPluginPrefs != null) {
             readPrefs(mPluginPrefs);
         }
+
+        int type = getAudioType();
         int size = getAudioCaptureSize();
         if (mAudioCapture == null || mAudioCapture.getSize() != size) {
             if (mAudioCapture != null) mAudioCapture.release();
-            mAudioCapture = createAudioCapture(getAudioType(), size);
+            mAudioCapture = createAudioCapture(type, size);
             int capSize = mAudioCapture.getSize();
             mVizData = new int[capSize];
-            mAnalyzer = new int[Math.max(1, capSize / 2)];
+            mAnalyzer = new int[capSize / 2];
             mPcmSmoothed = new float[capSize];
         }
         mAudioCapture.start();
@@ -167,11 +220,10 @@ public final class WaveScene extends AudioVisBase {
     @Override
     protected void readPrefs(SharedPreferences p) {
         super.readPrefs(p);
-        String idle = p.getString("musicvis_idle_mode", "wave");
-        if ("simulate".equals(idle)) mIdleMode = IDLE_SIMULATE;
-        else if ("flat".equals(idle)) mIdleMode = IDLE_FLAT;
+        String v = p.getString("musicvis_idle_mode", "wave");
+        if ("simulate".equals(v)) mIdleMode = IDLE_SIMULATE;
+        else if ("flat".equals(v)) mIdleMode = IDLE_FLAT;
         else mIdleMode = IDLE_WAVE;
-
         int sensitivity = safeParseInt(safeGetString(p, "musicvis_beat_sensitivity", "100"), 100);
         mBeatDetector.setSensitivity(sensitivity / 100f);
         int tweenMs =
@@ -179,21 +231,26 @@ public final class WaveScene extends AudioVisBase {
                         safeGetString(p, "musicvis_beat_tween_ms", "200"),
                         (int) BeatRotation.DEFAULT_TWEEN_MS);
         mBeatRotation.setTweenMs(tweenMs);
-
         String mode = p.getString("musicvis_page_rotation_mode", PageRotation.MODE_LEGACY);
         if (PageRotation.MODE_BEAT.equals(mode) && !PageRotation.MODE_BEAT.equals(mRotationMode)) {
             mFluxPrimed = false;
         }
         mRotationMode = mode;
         mSlowFall = p.getBoolean("musicvis_slow_fall", false);
-        mMultiColorEnabled = false;
-
-        setSpectrumBarHeight(safeGetInt(p, PREF_SPECTRUM_BAR_HEIGHT, DEFAULT_BAR_HEIGHT));
-        mSymmetry = readSymmetry(p);
+        mMultiColorEnabled =
+                isMultiColorMode(mRecolorEnabled, p.getString("musicvis_recolor_mode", "static"));
+        if (mMode == Mode.FFT) {
+            mSingleBarMode = p.getBoolean(PREF_SINGLE_BAR_MODE, false);
+            setSpectrumBarHeight(safeGetInt(p, PREF_SPECTRUM_BAR_HEIGHT, DEFAULT_BAR_HEIGHT));
+            mSymmetry = readSymmetry(p);
+        } else {
+            mSingleBarMode = false;
+        }
     }
 
+    /** 多彩是着色模式列表里的一个取值；着色开关关闭时不能生效。 */
     static boolean isMultiColorMode(boolean recolorEnabled, String recolorMode) {
-        return false;
+        return recolorEnabled && "multicolor".equals(recolorMode);
     }
 
     static Symmetry readSymmetry(SharedPreferences prefs) {
@@ -219,6 +276,7 @@ public final class WaveScene extends AudioVisBase {
         mSpectrumBarScale = Math.max(25, Math.min(200, percent)) / 100f;
     }
 
+    /** 桌面每页的偏移步长，来自 {@code onOffsetsChanged} 的 xStep。 */
     void setScrollStep(float xStep) {
         mScrollStep = xStep;
     }
@@ -228,15 +286,25 @@ public final class WaveScene extends AudioVisBase {
         mPageOffset = xOffset;
     }
 
-    // ---- Touch-drag API (no touch-point visual) ----
+    // ---- Optional single-bar touch-drag API (active only in vis3_single_bar_mode) ----
+
+    public void setSingleBarMode(boolean enabled) {
+        mSingleBarMode = (mMode == Mode.FFT) && enabled;
+        if (!mSingleBarMode) {
+            mDragging = false;
+            mTargetLevel = 0f;
+            mCurrentLevel = 0f;
+        }
+    }
 
     public void onTouchDown(float y, float viewHeight) {
+        if (!mSingleBarMode) return;
         mDragging = true;
         mTargetLevel = mapDragToLevel(y, viewHeight);
     }
 
     public void onTouchMove(float y, float viewHeight) {
-        if (!mDragging) return;
+        if (!mSingleBarMode || !mDragging) return;
         mTargetLevel = mapDragToLevel(y, viewHeight);
     }
 
@@ -247,38 +315,44 @@ public final class WaveScene extends AudioVisBase {
 
     private static float mapDragToLevel(float y, float viewHeight) {
         if (viewHeight <= 0f) return 0f;
-        return clamp01((viewHeight - y) / viewHeight);
+        float raw = (viewHeight - y) / viewHeight;
+        return raw < 0f ? 0f : (raw > 1f ? 1f : raw);
     }
 
-    private static float clamp01(float v) {
-        return v < 0f ? 0f : (v > 1f ? 1f : v);
-    }
-
-    // ---- Point data init ----
+    // ---- point data init ----
 
     void initPointData() {
         int outlen = mPointData.length / 8;
         int half = outlen / 2;
         for (int i = 0; i < outlen; i++) {
-            int idx = i * 8;
-            mPointData[idx] = i - half;
-            mPointData[idx + 1] = BASE_BAR_HALF_HEIGHT;
-            mPointData[idx + 2] = 0f;
-            mPointData[idx + 3] = 0f;
-            mPointData[idx + 4] = i - half;
-            mPointData[idx + 5] = -BASE_BAR_HALF_HEIGHT;
-            mPointData[idx + 6] = 1f;
-            mPointData[idx + 7] = 0f;
+            mPointData[i * 8] = i - half;
+            mPointData[i * 8 + 2] = 0f;
+            mPointData[i * 8 + 3] = 0f;
+            mPointData[i * 8 + 4] = i - half;
+            mPointData[i * 8 + 6] = 1.0f;
+            mPointData[i * 8 + 7] = 0f;
         }
     }
 
-    // ---- Timing helpers ----
+    // ---- wave data update ----
+
+    private float advanceTime(long nowMs) {
+        float scale = frameScale(mLastUpdateMs, nowMs);
+        mLastUpdateMs = nowMs;
+        return scale;
+    }
 
     static float frameScale(long previousMs, long nowMs) {
-        if (previousMs < 0L) return 1f;
+        if (previousMs < 0L) {
+            return 1f;
+        }
         float dt = (nowMs - previousMs) / 1000f;
-        if (dt < 0f) dt = 0f;
-        if (dt > 0.1f) dt = 0.1f;
+        if (dt < 0f) {
+            dt = 0f;
+        }
+        if (dt > 0.1f) {
+            dt = 0.1f;
+        }
         return dt * REFERENCE_FPS;
     }
 
@@ -295,30 +369,113 @@ public final class WaveScene extends AudioVisBase {
         return slowFall ? (int) (oldval * fallFactor(frameScale)) : oldval - fallStep(frameScale);
     }
 
-    private float advanceDtSeconds(long nowMs) {
-        float scale = frameScale(mLastUpdateMs, nowMs);
-        mLastUpdateMs = nowMs;
-        return scale / REFERENCE_FPS;
+    void updateWaveData(long nowMs) {
+        float frameScale = advanceTime(nowMs);
+        if (mMultiColorEnabled) {
+            mMultiColorPhase = (mMultiColorPhase + 0.004f * frameScale) % 1.0f;
+        }
+
+        if (mMode == Mode.FFT && mSingleBarMode) {
+            updateSingleBarMode(nowMs, frameScale / REFERENCE_FPS);
+            return;
+        }
+
+        int len = 0;
+        if (mAudioCapture != null) {
+            if (mMode == Mode.PCM) {
+                mVizData = mAudioCapture.getFormattedData(1, 1);
+                len = mVizData.length;
+            } else {
+                mVizData = mAudioCapture.getFormattedData(1, 1);
+                len = mVizData.length / 2;
+            }
+        }
+
+        if (len == 0) {
+            if (mIdleMode != IDLE_WAVE) {
+                mIdle = 0;
+                len = synthesizeData();
+                if (len == 0) {
+                    updateBeatAngle(nowMs);
+                    return;
+                }
+            } else {
+                if (mIdle == 0) mIdle = 1;
+                updateBeatAngle(nowMs);
+                return;
+            }
+        }
+
+        if (mMode == Mode.PCM) {
+            int outlen = mPointData.length / 8;
+            if (len > outlen) len = outlen;
+            if (mIdle != 0) mIdle = 0;
+            float alpha = 0.3f;
+            float gain = volumeGain();
+            for (int i = 0; i < len; i++) {
+                float smoothed = alpha * mVizData[i] + (1f - alpha) * mPcmSmoothed[i];
+                mPcmSmoothed[i] = smoothed;
+                mPointData[i * 8 + 1] = smoothed * gain;
+                mPointData[i * 8 + 5] = -smoothed * gain;
+            }
+        } else {
+            len = len / 2;
+            if (len > mAnalyzer.length) len = mAnalyzer.length;
+            if (mIdle != 0) mIdle = 0;
+            float gain = volumeGain();
+
+            for (int i = 1; i < len - 1; i++) {
+                int val1 = mVizData[i * 2];
+                int val2 = mVizData[i * 2 + 1];
+                int val = val1 * val1 + val2 * val2;
+                int newval = val * (i / 16 + 1);
+                int oldval = mAnalyzer[i];
+                int floor = releaseFloor(oldval, frameScale, mSlowFall);
+                if (newval < floor) {
+                    newval = floor;
+                }
+                mAnalyzer[i] = newval;
+            }
+
+            if (isBeatMode()) {
+                float flux = lowFrequencyFlux(len);
+                if (flux >= 0f) {
+                    float strength = mBeatDetector.onEnergy(flux, nowMs);
+                    if (strength >= 0f) mBeatRotation.onBeat(strength, nowMs);
+                }
+            }
+
+            int outlen = mPointData.length / 8;
+            int width = Math.min(mWidth, outlen);
+            int skip = (outlen - width) / 2;
+
+            for (int i = 0; i < width; i++) {
+                double frac = (double) i / width;
+                int binIdx = (int) (Math.pow(frac, 1.5) * (len - 1));
+                if (binIdx < 0) binIdx = 0;
+                if (binIdx >= len) binIdx = len - 1;
+                float val = mAnalyzer[binIdx] / 8f;
+                if (val < 1f && val > -1f) val = 1f;
+                int idx = (i + skip) * 8;
+                mPointData[idx + 1] = val * gain;
+                mPointData[idx + 5] = -val * gain;
+            }
+        }
+        mWaveCounter++;
+        if (mRecolorDynamic && mRecolorEnabled && len > 0) {
+            updateDynamicHue();
+        }
+        updateBeatAngle(nowMs);
     }
 
-    // ---- vis3 update ----
-
-    void updateWaveData(long nowMs) {
-        float dt = advanceDtSeconds(nowMs);
-
+    private void updateSingleBarMode(long nowMs, float dt) {
         if (mDragging) {
             float k = Math.min(1f, DRAG_ATTACK_SPEED * dt);
             mCurrentLevel += (mTargetLevel - mCurrentLevel) * k;
         } else {
-            float factor = 1f - (float) Math.exp(-RELEASE_DECAY_RATE * dt);
-            mCurrentLevel += (0f - mCurrentLevel) * factor;
-            if (mCurrentLevel < 0.0005f) {
-                mCurrentLevel = 0f;
-            }
-        }
-
-        if (mAudioCapture != null) {
-            mVizData = mAudioCapture.getFormattedData(1, 1);
+            float decay = 1f - (float) Math.exp(-RELEASE_DECAY_RATE * dt);
+            mCurrentLevel += (0f - mCurrentLevel) * decay;
+            if (mCurrentLevel < 0.0005f) mCurrentLevel = 0f;
         }
 
         float halfHeight =
@@ -335,22 +492,20 @@ public final class WaveScene extends AudioVisBase {
             mPointData[idx + 4] = i - half;
             mPointData[idx + 5] = -halfHeight;
         }
-
         mIdle = 0;
         mWaveCounter++;
+        updateBeatAngle(nowMs);
+    }
 
-        if (PageRotation.MODE_BEAT.equals(mRotationMode)) {
-            float flux = lowFrequencyFlux(mAnalyzer != null ? mAnalyzer.length : 0);
-            if (flux >= 0f) {
-                float strength = mBeatDetector.onEnergy(flux, nowMs);
-                if (strength >= 0f) mBeatRotation.onBeat(strength, nowMs);
-            }
-            mBeatAngle = mBeatRotation.update(nowMs);
-        }
+    private boolean isBeatMode() {
+        return PageRotation.MODE_BEAT.equals(mRotationMode);
+    }
+
+    private void updateBeatAngle(long nowMs) {
+        if (isBeatMode()) mBeatAngle = mBeatRotation.update(nowMs);
     }
 
     private float lowFrequencyFlux(int bins) {
-        if (mAnalyzer == null || bins <= 1) return -1f;
         int low = Math.min(Math.min(bins, mPreviousLowBins.length), Math.max(8, bins / 8));
         float flux = 0f;
         for (int i = 1; i < low; i++) {
@@ -369,37 +524,319 @@ public final class WaveScene extends AudioVisBase {
     int synthesizeData() {
         int expected = (mAudioCapture != null) ? mAudioCapture.getSize() : getAudioCaptureSize();
         if (expected <= 0) return 0;
+
         if (mSynthData == null || mSynthData.length != expected) {
             mSynthData = new int[expected];
+            if (mMode == Mode.FFT) {
+                int bins = expected / 2;
+                mSynthPhase = new float[bins];
+                mNoteBin = new int[NOTE_POOL];
+                mNoteAmp = new float[NOTE_POOL];
+                mNoteWidth = new float[NOTE_POOL];
+                mNoteDecay = new float[NOTE_POOL];
+                mFftFrame = 0f;
+            }
         }
         mVizData = mSynthData;
+
         if (mIdleMode == IDLE_FLAT) {
             Arrays.fill(mSynthData, 0);
-            return expected / 2;
+            return (mMode == Mode.PCM) ? expected : expected / 2;
         }
+        return (mMode == Mode.PCM) ? synthesizePcm(expected) : synthesizeFft(expected);
+    }
+
+    private int synthesizePcm(int expected) {
+        mPcmFrame += 1f;
+        if (mVoicePhase == null) {
+            mVoicePhase = new float[VOICE_COUNT];
+            mVoiceAmp = new float[VOICE_COUNT];
+            mVoiceAmpTarget = new float[VOICE_COUNT];
+            mVoiceFreq = new float[VOICE_COUNT];
+            for (int k = 0; k < VOICE_COUNT; k++) {
+                mVoiceFreq[k] = 0.002f + mSynthRand.nextFloat() * mSynthRand.nextFloat() * 0.15f;
+                mVoiceAmp[k] = mVoiceAmpTarget[k] = 10f + mSynthRand.nextFloat() * 20f;
+            }
+        }
+        if (--mPcmRetuneTimer <= 0) {
+            mPcmRetuneTimer = 300 + mSynthRand.nextInt(300);
+            for (int k = 0; k < VOICE_COUNT; k++) {
+                if (mSynthRand.nextFloat() < 0.6f) {
+                    mVoiceFreq[k] =
+                            0.002f + mSynthRand.nextFloat() * mSynthRand.nextFloat() * 0.15f;
+                }
+            }
+        }
+        if (--mPcmEnergyTimer <= 0) {
+            mPcmEnergyTimer = 80 + mSynthRand.nextInt(120);
+            mPcmEnergyTarget = 0.6f + mSynthRand.nextFloat() * 0.9f;
+        }
+        mPcmEnergy += (mPcmEnergyTarget - mPcmEnergy) * 0.05f;
+        if (--mPcmBeatTimer <= 0) {
+            mPcmBeatTimer = 55 + mSynthRand.nextInt(130);
+            mPcmBeatEnv = 1f;
+        }
+        mPcmBeatEnv *= 0.9f;
+        for (int k = 0; k < VOICE_COUNT; k++) {
+            if (mSynthRand.nextFloat() < 0.08f) {
+                mVoiceAmpTarget[k] = 8f + mSynthRand.nextFloat() * 26f;
+            }
+            mVoiceAmp[k] += (mVoiceAmpTarget[k] - mVoiceAmp[k]) * 0.03f;
+        }
+
+        float env = (0.4f + 0.6f * mPcmEnergy) * (1f + 0.7f * mPcmBeatEnv);
+        float frame = mPcmFrame;
         for (int i = 0; i < expected; i++) {
-            mSynthData[i] =
-                    (int)
-                            (Math.sin(i * 0.05 + mWaveCounter * 0.1)
-                                    * 16
-                                    * (0.5f + mSynthRand.nextFloat() * 0.5f));
+            float n = (float) Math.sin(i * 12.9898 + frame * 1.31) * 43758.5453f;
+            n = n - (float) Math.floor(n);
+            float v = (n * 2f - 1f) * 24f * env;
+            float vsum = 0f;
+            for (int k = 0; k < VOICE_COUNT; k++) {
+                mVoicePhase[k] += mVoiceFreq[k];
+                vsum += mVoiceAmp[k] * (float) Math.sin(mVoicePhase[k]);
+            }
+            v += vsum * env;
+            v += mPcmBeatEnv * 70f * (float) Math.sin(i * 0.024f + frame * 0.7f);
+            float spat =
+                    0.62f
+                            + 0.38f
+                                    * (0.6f * (float) Math.sin(i * 0.0031f + frame * 0.033f)
+                                            + 0.4f
+                                                    * (float)
+                                                            Math.sin(
+                                                                    i * 0.0077f - frame * 0.021f));
+            v *= spat;
+            int s = (int) v;
+            if (s > 127) s = 127;
+            if (s < -127) s = -127;
+            mSynthData[i] = s;
+        }
+        return expected;
+    }
+
+    private int synthesizeFft(int expected) {
+        int bins = expected / 2;
+        mFftFrame += 1f;
+        if (mBinDrift == null || mBinDrift.length != bins) {
+            mBinDrift = new float[bins];
+            for (int i = 0; i < bins; i++) mBinDrift[i] = mSynthRand.nextFloat() * 2f - 1f;
+        }
+        if (--mFftEnergyTimer <= 0) {
+            mFftEnergyTimer = 120 + mSynthRand.nextInt(160);
+            mFftEnergyTarget = 0.8f + mSynthRand.nextFloat() * 0.5f;
+        }
+        mFftEnergy += (mFftEnergyTarget - mFftEnergy) * 0.02f;
+        if (--mFftBeatTimer <= 0) {
+            mFftBeatTimer = 55 + mSynthRand.nextInt(160);
+            mFftBeatEnv = 1f;
+        }
+        mFftBeatEnv *= 0.935f;
+
+        if (mFftBeatEnv > 0.92f) {
+            int bursts = 2 + (mSynthRand.nextFloat() < 0.5f ? 1 : 0);
+            for (int s = 0; s < bursts; s++) {
+                int slot = freeNoteSlot();
+                if (slot < 0) break;
+                int bin = 1 + (int) (Math.pow(mSynthRand.nextFloat(), 1.4f) * bins * 0.6f);
+                if (bin >= bins) bin = bins - 1;
+                mNoteBin[slot] = bin;
+                mNoteAmp[slot] = 40f + mSynthRand.nextFloat() * 70f;
+                mNoteWidth[slot] = bins * (0.12f + mSynthRand.nextFloat() * 0.2f);
+                mNoteDecay[slot] = 0.93f + mSynthRand.nextFloat() * 0.03f;
+            }
+        }
+        if (mSynthRand.nextFloat() < 0.8f) spawnNarrowNote(bins);
+        if (mSynthRand.nextFloat() < 0.3f) spawnNarrowNote(bins);
+
+        for (int k = 0; k < NOTE_POOL; k++) {
+            if (mNoteAmp[k] >= 1f) {
+                mNoteAmp[k] *= mNoteDecay[k];
+                if (mNoteAmp[k] < 1f) mNoteAmp[k] = 0f;
+            }
+        }
+        for (int i = 1; i < bins; i++) {
+            mBinDrift[i] += (mSynthRand.nextFloat() * 2f - 1f) * 0.14f - mBinDrift[i] * 0.03f;
+            float f = (float) i / bins;
+            float mag =
+                    (4.2f * (1f - f) * (1f - f) + 0.8f) * (1f + 0.25f * mBinDrift[i]) * mFftEnergy;
+            if (f < 0.3f) {
+                mag += mFftBeatEnv * 20f * (1f - f / 0.3f);
+            }
+            for (int k = 0; k < NOTE_POOL; k++) {
+                if (mNoteAmp[k] < 1f) continue;
+                float d = Math.abs(i - mNoteBin[k]);
+                if (d < mNoteWidth[k]) {
+                    mag += mNoteAmp[k] * (1f - d / mNoteWidth[k]);
+                }
+            }
+            if (mag > 127f) mag = 127f;
+            mSynthPhase[i] += 0.02f + 0.05f * f + 0.03f * (float) Math.sin(mFftFrame * 0.001f + i);
+            int re = (int) (mag * Math.cos(mSynthPhase[i]));
+            int im = (int) (mag * Math.sin(mSynthPhase[i]));
+            if (re > 127) re = 127;
+            else if (re < -127) re = -127;
+            if (im > 127) im = 127;
+            else if (im < -127) im = -127;
+            mSynthData[i * 2] = re;
+            mSynthData[i * 2 + 1] = im;
         }
         return expected / 2;
     }
 
-    void updateWaveDataFromArray(int[] data, int len) {
-        updateWaveData(System.currentTimeMillis());
+    private int freeNoteSlot() {
+        for (int k = 0; k < NOTE_POOL; k++) {
+            if (mNoteAmp[k] < 1f) return k;
+        }
+        return -1;
     }
 
+    private void spawnNarrowNote(int bins) {
+        int slot = freeNoteSlot();
+        if (slot < 0) return;
+        int bin;
+        if (mSynthRand.nextFloat() < 0.5f) {
+            bin = 1 + (int) (Math.pow(mSynthRand.nextFloat(), 1.6f) * bins * 0.5f);
+        } else {
+            bin = 1 + mSynthRand.nextInt(Math.max(1, bins - 2));
+        }
+        if (bin >= bins) bin = bins - 1;
+        mNoteBin[slot] = bin;
+        mNoteAmp[slot] = 25f + mSynthRand.nextFloat() * 55f;
+        mNoteWidth[slot] = 2f + mSynthRand.nextFloat() * 4f;
+        mNoteDecay[slot] = 0.90f + mSynthRand.nextFloat() * 0.05f;
+    }
+
+    void updateWaveDataFromArray(int[] data, int len) {
+        if (len == 0) {
+            if (mIdle == 0) mIdle = 1;
+            return;
+        }
+        if (mIdle != 0) mIdle = 0;
+
+        int outlen = mPointData.length / 8;
+        if (len > outlen) len = outlen;
+        for (int i = 0; i < len; i++) {
+            float val = data[i];
+            mPointData[i * 8 + 1] = val;
+            mPointData[i * 8 + 5] = -val;
+        }
+        mWaveCounter++;
+        if (mRecolorDynamic && mRecolorEnabled && len > 0) {
+            updateDynamicHue();
+        }
+    }
+
+    private void updateDynamicHue() {
+        float sum = 0f;
+        int count = 0;
+        int outlen = mPointData.length / 8;
+        int width = Math.min(mWidth, outlen);
+        if (width <= 0) width = outlen;
+        int skip = (outlen - width) / 2;
+        int end = outlen - skip;
+        if (skip < 0) skip = 0;
+        if (end > outlen) end = outlen;
+        for (int i = skip; i < end; i++) {
+            sum += Math.abs(mPointData[i * 8 + 1]);
+            count++;
+        }
+        if (count > 0) {
+            float avg = sum / count;
+            float norm = Math.min(1f, avg / 800f);
+            mHue = (mHue + norm * 0.03f) % 1.0f;
+        }
+    }
+
+    // ---- idle / fade ----
+
     void applyIdleAndFade() {
-        // Single smooth vis3 bar stays clean without idle jitter.
+        if (mMode == Mode.FFT && mSingleBarMode) {
+            return;
+        }
+        int width = mWidth;
+        if (width > 1024) width = 1024;
+        int skip = (1024 - width) / 2;
+        int end = 1024 - skip;
+
+        if (mIdle != 0) {
+            if (fadeoutcounter > 0) {
+                for (int i = skip; i < end; i++) {
+                    float val = Math.abs(mPointData[i * 8 + 1]);
+                    val = val * FADEOUT_FACTOR;
+                    if (val < 2f) val = 2f;
+                    mPointData[i * 8 + 1] = val;
+                    mPointData[i * 8 + 5] = -val;
+                }
+                fadeoutcounter--;
+                if (fadeoutcounter == 0) {
+                    wave1amp = 0;
+                    wave2amp = 0;
+                    wave3amp = 0;
+                    wave4amp = 0;
+                }
+            } else {
+                makeIdleWave(mPointData);
+            }
+            fadeincounter = FADEIN_LENGTH;
+        } else {
+            if (fadeincounter > 0 && fadeoutcounter == 0) {
+                makeIdleWave(idleWave);
+                if (lastWaveCounter != mWaveCounter) {
+                    lastWaveCounter = mWaveCounter;
+                    for (int i = skip; i < end; i++) {
+                        float val = Math.abs(mPointData[i * 8 + 1]);
+                        mPointData[i * 8 + 1] =
+                                (val * (FADEIN_LENGTH - fadeincounter)
+                                                + idleWave[i * 8 + 1] * fadeincounter)
+                                        / FADEIN_LENGTH;
+                        mPointData[i * 8 + 5] =
+                                (-val * (FADEIN_LENGTH - fadeincounter)
+                                                + idleWave[i * 8 + 5] * fadeincounter)
+                                        / FADEIN_LENGTH;
+                    }
+                }
+                fadeincounter--;
+                if (fadeincounter == 0) {
+                    fadeoutcounter = FADEOUT_LENGTH;
+                }
+            } else {
+                fadeoutcounter = FADEOUT_LENGTH;
+            }
+        }
     }
 
     void makeIdleWave(float[] points) {
-        // Retained for compatibility.
+        float amp1 = (float) Math.sin(0.007f * wave1amp) * 120f;
+        float amp2 = (float) Math.sin(0.023f * wave2amp) * 80f;
+        float amp3 = (float) Math.sin(0.011f * wave3amp) * 40f;
+        float amp4 = (float) Math.sin(0.031f * wave4amp) * 20f;
+        int skip = (1024 - mWidth) / 2;
+        if (skip < 0) skip = 0;
+        int end = 1024 - skip;
+        for (int i = skip; i < end; i++) {
+            float val =
+                    (float)
+                            (Math.sin(0.013f * (wave1pos + i)) * amp1
+                                    + Math.sin(0.029f * (wave2pos + i)) * amp2);
+            float off =
+                    (float)
+                            (Math.sin(0.005f * (wave3pos + i)) * amp3
+                                    + Math.sin(0.017f * (wave4pos + i)) * amp4);
+            if (val < 2f && val > -2f) val = 2f;
+            points[i * 8 + 1] = val + off;
+            points[i * 8 + 5] = -val + off;
+        }
+        wave1pos++;
+        wave1amp++;
+        wave2pos--;
+        wave2amp++;
+        wave3pos++;
+        wave3amp++;
+        wave4pos++;
+        wave4amp++;
     }
 
-    // ---- Buffers ----
+    // ---- buffer building ----
 
     void updateBuffers() {
         for (int i = 0; i < LINE_COUNT; i++) {
@@ -418,23 +855,75 @@ public final class WaveScene extends AudioVisBase {
     }
 
     void applySpectrumBarHeight(Symmetry symmetry) {
-        // Already applied in updateWaveData().
-    }
+        float scale = mSpectrumBarScale;
+        if (mMode != Mode.FFT || mSingleBarMode || scale == 1f) return;
 
-    void updateAdjustBuffer() {
-        float h = mRecolorEnabled ? mHue : -1f;
-        float s = mRecolorEnabled ? mSaturation : 1f;
-        float v = mRecolorEnabled ? mBrightness : 1f;
-
-        for (int i = 0; i < LINE_COUNT * 2; i++) {
-            int b = i * 3;
-            mAdjustData[b] = h;
-            mAdjustData[b + 1] = s;
-            mAdjustData[b + 2] = v;
+        float clipUnitsPerBarUnit = 0f;
+        if (symmetry == Symmetry.NONE) {
+            clipUnitsPerBarUnit = barClipScale(mMvp);
+        } else {
+            for (int i = 0; i < symmetry.copies; i++) {
+                clipUnitsPerBarUnit = Math.max(clipUnitsPerBarUnit, barClipScale(mSymmetryMvps[i]));
+            }
+        }
+        float maxHalfHeight =
+                scale < 1f && clipUnitsPerBarUnit > 0f
+                        ? scale / clipUnitsPerBarUnit
+                        : Float.POSITIVE_INFINITY;
+        for (int i = 1; i < mPositions.length; i += 2) {
+            float scaled = mPositions[i] * scale;
+            mPositions[i] = Math.copySign(Math.min(Math.abs(scaled), maxHalfHeight), scaled);
         }
     }
 
-    // ---- MVP (X symmetry enabled) ----
+    private static float barClipScale(float[] matrix) {
+        return Math.max(Math.abs(matrix[4]), Math.abs(matrix[5]));
+    }
+
+    void updateAdjustBuffer() {
+        float baseHue = mRecolorEnabled ? mHue : 0f;
+        float sat = mRecolorEnabled ? mSaturation : 1f;
+        float val = mRecolorEnabled ? mBrightness : 1f;
+
+        if (!mMultiColorEnabled || mSingleBarMode) {
+            float h = mRecolorEnabled ? mHue : -1f;
+            for (int i = 0; i < LINE_COUNT * 2; i++) {
+                int b = i * 3;
+                mAdjustData[b] = h;
+                mAdjustData[b + 1] = sat;
+                mAdjustData[b + 2] = val;
+            }
+            return;
+        }
+
+        float spread = (mMode == Mode.FFT) ? 1.25f : 1.0f;
+        for (int i = 0; i < LINE_COUNT; i++) {
+            float norm = (float) i / (LINE_COUNT - 1);
+            float amp = Math.abs(mPointData[i * 8 + 1]);
+            float ampBoost = Math.min(0.12f, amp / 4000f);
+
+            float hueStart = baseHue + mMultiColorPhase + norm * spread;
+            float hueEnd = hueStart + 0.04f + ampBoost;
+
+            float vStart = clampValue(val * (0.92f + ampBoost));
+            float vEnd = clampValue(val * (1.0f + ampBoost * 1.5f));
+
+            int b0 = i * 6;
+            mAdjustData[b0] = hueStart;
+            mAdjustData[b0 + 1] = sat;
+            mAdjustData[b0 + 2] = vStart;
+
+            mAdjustData[b0 + 3] = hueEnd;
+            mAdjustData[b0 + 4] = sat;
+            mAdjustData[b0 + 5] = vEnd;
+        }
+    }
+
+    private static float clampValue(float v) {
+        return Math.max(0.1f, Math.min(1.5f, v));
+    }
+
+    // ---- MVP ----
 
     void updateMvp(Symmetry symmetry) {
         float left, right, bottom, top;
@@ -453,11 +942,15 @@ public final class WaveScene extends AudioVisBase {
         }
         Mat4.orthoM(mProj, left, right, bottom, top, -1f, 1f);
 
+        String rotationMode = mRotationMode;
         float rotation =
-                PageRotation.MODE_BEAT.equals(mRotationMode)
+                PageRotation.MODE_BEAT.equals(rotationMode)
                         ? mBeatAngle
-                        : PageRotation.degrees(mPageOffset, mScrollStep, 360f, mRotationMode);
-
+                        : PageRotation.degrees(
+                                mPageOffset,
+                                mScrollStep,
+                                mMode == Mode.FFT ? 360f : 180f,
+                                rotationMode);
         if (symmetry == Symmetry.X) {
             buildXMvps(rotation);
             return;
@@ -473,6 +966,7 @@ public final class WaveScene extends AudioVisBase {
         Mat4.setIdentityM(mModel);
         Mat4.rotateM(mModel, rotation, 0f, 0f, 1f);
         Mat4.scaleM(mModel, scale, scale, scale);
+
         Mat4.multiplyMM(mMvp, mProj, mModel);
     }
 
